@@ -375,6 +375,22 @@ def serve_ui():
     return FileResponse(built_index)
 
 
+@app.get("/google-logo.svg", include_in_schema=False)
+def serve_google_logo():
+    logo = FRONTEND_DIST / "google-logo.svg"
+    if not logo.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(logo, media_type="image/svg+xml")
+
+
+@app.get("/favicon.svg", include_in_schema=False)
+def serve_favicon():
+    icon = FRONTEND_DIST / "favicon.svg"
+    if not icon.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    return FileResponse(icon, media_type="image/svg+xml")
+
+
 @app.get("/health", include_in_schema=False)
 def health():
     return {"api_status": "live"}

@@ -13,6 +13,7 @@
 #   companies_match             — fuzzy-compare two company names.
 #   application_matches_delete_filters — check if an application matches delete criteria.
 #   status_rank                 — numeric rank of an application status.
+#   merge_status                — keep the more advanced status when merging.
 #   merge_job_notes             — append new notes to existing notes (no Gmail prefix).
 # =============================================================================
 import re
@@ -34,11 +35,17 @@ _COMPANY_SUFFIXES = {
 }
 
 _STATUS_RANKS = {
+    "to be sent": 0,
+    "in progress": 0,
     "applied": 1,
+    "viewed": 1,
+    "replied": 2,
     "assessment": 2,
     "interview": 3,
     "offer": 4,
     "rejected": 4,
+    "ghosted": 4,
+    "withdrawn": 4,
 }
 
 
@@ -112,6 +119,17 @@ def application_matches_delete_filters(
 
 def status_rank(status: str) -> int:
     return _STATUS_RANKS.get(status.strip().casefold(), 0)
+
+
+def merge_status(existing_status: str, incoming_status: str) -> str:
+    """Return the more advanced of two statuses so merges never regress."""
+    incoming = (incoming_status or "").strip()
+    existing = (existing_status or "").strip()
+    if not incoming:
+        return existing
+    if not existing:
+        return incoming
+    return incoming if status_rank(incoming) >= status_rank(existing) else existing
 
 
 def merge_job_notes(

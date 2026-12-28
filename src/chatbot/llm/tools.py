@@ -4,7 +4,7 @@ from typing import Annotated, Literal, Optional
 from langchain_core.runnables import RunnableConfig
 # from langchain_tavily import TavilySearch
 from langchain_core.tools import tool
-from sqlalchemy import Column, Integer, String, Text, UniqueConstraint, text
+from sqlalchemy import Column, Integer, String, Text, UniqueConstraint, text, update as sa_update
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, load_only
 from tavily import TavilyClient
@@ -26,6 +26,7 @@ from src.chatbot.job_application_merge import (
     application_matches_delete_filters,
     companies_match,
     merge_job_notes,
+    merge_status,
     normalize_company_name,
 )
 from src.chatbot.llm.rag import retrieve_context
@@ -81,15 +82,24 @@ def upsert_job_application(
     follow_up_date: str = "",
     job_link: str = "",
     notes: str = "",
+    preserve_source_and_date: bool = False,
+    source_updated_at: str = "",
 ) -> dict[str, str | None]:
-    """Upsert a tracker row, merging records for equivalent company names."""
+    """Upsert a tracker row, merging records for equivalent company names.
+
+    With ``preserve_source_and_date``, an existing row keeps its original
+    source and applied date (only filled when empty), its status never
+    regresses, and matching requires the same role in addition to a matching
+    company. ``source_updated_at`` (e.g. an email's received timestamp)
+    overrides the sync execution time used for ``updated_at``.
+    """
     userid = str(user_id).strip()
     clean_company = company.strip()
     clean_role = role.strip()
     if not userid or not clean_company or not clean_role:
         raise ValueError("user_id, company, and role must be non-empty")
 
-    now_time = datetime.now().strftime("%Y-%m-%d %H:%M")
+    now_time = source_updated_at.strip() or datetime.now().strftime("%Y-%m-%d %H:%M")
     normalized_date = normalize_tracker_date(date_applied)
     normalized_follow_up_date = normalize_tracker_date(follow_up_date)
     resolved_track = role_track.strip() or _detect_role_track(clean_role)
@@ -124,6 +134,12 @@ def upsert_job_application(
             for application in existing_rows
             if companies_match(application.company, clean_company)
         ]
+        if preserve_source_and_date and clean_role:
+            matching_rows = [
+                application
+                for application in matching_rows
+                if (application.role or "").strip().casefold() == clean_role.casefold()
+            ]
 
         if matching_rows:
             normalized_company = normalize_company_name(clean_company)
@@ -136,7 +152,10 @@ def upsert_job_application(
                 reverse=True,
             )
             application = matching_rows[0]
-            application.status = status
+            if preserve_source_and_date:
+                application.status = merge_status(application.status, status)
+            else:
+                application.status = status
 
             for field in (
                 "source",
@@ -146,8 +165,15 @@ def upsert_job_application(
                 "follow_up_date",
                 "job_link",
             ):
-                if insert_values[field]:
-                    setattr(application, field, insert_values[field])
+                if not insert_values[field]:
+                    continue
+                if (
+                    preserve_source_and_date
+                    and field in ("source", "date_applied")
+                    and getattr(application, field)
+                ):
+                    continue
+                setattr(application, field, insert_values[field])
 
             application.notes = merge_job_notes(
                 application.notes,
@@ -707,6 +733,139 @@ def delete_job_applications(
     return (
         f"Deleted {len(matching_rows)} job application entry(ies) matching "
         f"({criteria}): " + "; ".join(deleted_names)
+    )
+
+
+def _bulk_matching_rows(conn, user_id: str, filters: dict) -> list:
+    query = conn.query(JobApplication).filter(JobApplication.user_id == user_id)
+    if filters.get("current_status"):
+        query = query.filter(JobApplication.status.ilike(filters["current_status"]))
+    if filters.get("source"):
+        query = query.filter(JobApplication.source.ilike(filters["source"]))
+    if filters.get("role_track"):
+        query = query.filter(JobApplication.role_track.ilike(filters["role_track"]))
+    if filters.get("applied_before"):
+        query = query.filter(JobApplication.date_applied < filters["applied_before"])
+    if filters.get("applied_after"):
+        query = query.filter(JobApplication.date_applied > filters["applied_after"])
+    rows = query.all()
+    if filters.get("company"):
+        rows = [
+            row
+            for row in rows
+            if companies_match(row.company or "", filters["company"])
+        ]
+    return rows
+
+
+@tool
+def bulk_update_applications(
+    config: RunnableConfig,
+    new_status: Annotated[
+        Literal[
+            "Applied",
+            "Viewed",
+            "Replied",
+            "Assessment",
+            "Interview",
+            "Offer",
+            "Rejected",
+            "Ghosted",
+            "Withdrawn",
+            "To Be Sent",
+            "In Progress",
+        ],
+        "Status to set on every matching application.",
+    ],
+    current_status: Annotated[str, "Only applications currently in this status, e.g. 'Applied'. Empty for any status."] = "",
+    company: Annotated[str, "Only applications at this company (fuzzy match). Empty for any company."] = "",
+    source: Annotated[str, "Only applications from this source, e.g. 'LinkedIn' or 'Referral'. Empty for any source."] = "",
+    role_track: Annotated[str, "Only applications in this track: 'AI/ML', 'Data', 'Software', 'UX/Design', 'Product/Biz', 'Other'. Empty for any track."] = "",
+    applied_before: Annotated[str, "Only applications applied before this date (YYYY-MM-DD, exclusive). Empty for no lower bound."] = "",
+    applied_after: Annotated[str, "Only applications applied after this date (YYYY-MM-DD, exclusive). Empty for no upper bound."] = "",
+    execute: Annotated[bool, "False (default) only previews how many applications match. Pass True ONLY after the user explicitly confirmed the preview count in their previous message."] = False,
+) -> str:
+    """Bulk-update the status of many tracked applications at once, e.g. mark every old 'Applied' application before a date as 'Ghosted'.
+
+    Two-step flow, always:
+    1. Call with execute=False to preview how many applications match and show a sample.
+    2. Tell the user the count and ask for explicit confirmation.
+    3. Only after the user confirms, call again with the same filters, execute=True,
+       and the same new_status.
+
+    At least one filter (current_status, company, source, role_track,
+    applied_before, applied_after) is required. Matching is done in a single
+    database update, so large batches (130+ rows) are fine.
+    """
+    user_id = str(config["configurable"]["user_id"]).strip()
+    filters = {
+        "current_status": current_status.strip(),
+        "company": company.strip(),
+        "source": source.strip(),
+        "role_track": role_track.strip(),
+        "applied_before": "",
+        "applied_after": "",
+    }
+    try:
+        filters["applied_before"] = normalize_tracker_date(applied_before) or ""
+        filters["applied_after"] = normalize_tracker_date(applied_after) or ""
+    except ValueError as exc:
+        return f"Invalid date filter: {exc}"
+
+    if not any(filters.values()):
+        return (
+            "No applications were changed. Provide at least one filter, such as "
+            "current status, company, source, role track, or applied-date range, "
+            "so the update does not touch the whole tracker."
+        )
+    if (
+        filters["applied_before"]
+        and filters["applied_after"]
+        and filters["applied_after"] >= filters["applied_before"]
+    ):
+        return "Invalid date range: the 'applied after' date must be before the 'applied before' date."
+    if filters["current_status"].casefold() == new_status.casefold():
+        return f"Those applications are already marked '{new_status}', so nothing needs to change."
+
+    criteria = ", ".join(
+        f"{key.replace('_', ' ')}={value}" for key, value in filters.items() if value
+    )
+
+    with sessionMaker() as conn:
+        conn.execute(
+            text("SELECT pg_advisory_xact_lock(hashtextextended(:user_id, 0))"),
+            {"user_id": user_id},
+        )
+        matching_rows = _bulk_matching_rows(conn, user_id, filters)
+        count = len(matching_rows)
+
+        if count == 0:
+            return f"No applications match ({criteria})."
+
+        if not execute:
+            sample = "; ".join(
+                f"{row.company} | {row.role}" for row in matching_rows[:10]
+            )
+            return (
+                f"Preview only — no changes made yet. {count} application(s) match "
+                f"({criteria}) and would be set to '{new_status}'. "
+                f"Examples: {sample}. Ask the user to confirm before calling again "
+                f"with execute=True."
+            )
+
+        now_time = datetime.now().strftime("%Y-%m-%d %H:%M")
+        ids = [row.id for row in matching_rows]
+        result = conn.execute(
+            sa_update(JobApplication)
+            .where(JobApplication.id.in_(ids))
+            .values(status=new_status, updated_at=now_time)
+            .execution_options(synchronize_session=False)
+        )
+        conn.commit()
+        updated = result.rowcount if result.rowcount is not None else count
+
+    return (
+        f"Updated {updated} application(s) to '{new_status}' matching ({criteria})."
     )
 
 

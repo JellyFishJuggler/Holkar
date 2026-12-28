@@ -5,7 +5,9 @@ from src.chatbot.job_application_merge import (
     application_matches_delete_filters,
     companies_match,
     merge_job_notes,
+    merge_status,
     normalize_company_name,
+    status_rank,
 )
 
 
@@ -83,6 +85,19 @@ class JobApplicationMergeTests(unittest.TestCase):
         self.assertTrue(companies_match("Acme Labs", "Acme"))
         self.assertFalse(companies_match("abc", "abcdef"))
         self.assertFalse(companies_match("Acme", "Globex"))
+
+    def test_merge_status_never_regresses(self):
+        self.assertEqual(merge_status("Applied", "Assessment"), "Assessment")
+        self.assertEqual(merge_status("Interview", "Applied"), "Interview")
+        self.assertEqual(merge_status("Applied", "Rejected"), "Rejected")
+        self.assertEqual(merge_status("Rejected", "Applied"), "Rejected")
+        self.assertEqual(merge_status("Applied", "Ghosted"), "Ghosted")
+        self.assertEqual(merge_status("Applied", ""), "Applied")
+        self.assertEqual(merge_status("", "Applied"), "Applied")
+
+    def test_terminal_statuses_rank_highest(self):
+        self.assertGreater(status_rank("Ghosted"), status_rank("Interview"))
+        self.assertGreater(status_rank("Withdrawn"), status_rank("Applied"))
 
     def test_merge_job_notes_appends_without_erasing_or_duplicating_existing_notes(self):
         merged = merge_job_notes(
