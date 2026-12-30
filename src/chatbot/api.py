@@ -32,6 +32,7 @@ from chatbot.llm.rag import DocumentChunk
 from src.chatbot.memory import extract_and_save_memory, extract_conversation_memories
 from src.chatbot.llm.rag import ingest_text
 
+from google_auth_oauthlib.flow import Flow
 from google.oauth2 import id_token
 from google.auth.exceptions import GoogleAuthError
 from google.auth.transport import requests as google_requests
@@ -192,6 +193,8 @@ def _normalize_history_message(message: dict) -> dict:
         "content": content,
         "attachmentName": attachment_name,
         "chart_urls": list(dict.fromkeys(chart_urls)),
+        "gmail_connect_url": message.get("gmail_connect_url") or message.get("gmailConnectUrl") or "",
+        "sources": message.get("sources") if isinstance(message.get("sources"), list) else [],
     }
 
 
@@ -687,6 +690,7 @@ async def chat_stream(
     async def stream_events():
         sources = []
         chart_urls = []
+        gmail_connect_url = ""
         try:
             async for event in _streamResponseChatBot(
                 human_message=display_text,
@@ -708,8 +712,13 @@ async def chat_stream(
                     chart_url = event.get("url")
                     if chart_url and chart_url not in chart_urls:
                         chart_urls.append(chart_url)
+                if event["type"] == "connect_gmail":
+                    if isinstance(event.get("url"), str) and event["url"]:
+                        gmail_connect_url = event["url"]
                 if event["type"] == "complete":
                     response_text = event["AIMessage"]
+                    gmail_connect_url = gmail_connect_url or event.get("gmail_connect_url") or ""
+                    event["gmail_connect_url"] = gmail_connect_url or None
                     event["sources"] = sources
                     for chart_url in event.get("chart_urls", []):
                         if chart_url not in chart_urls:
@@ -747,6 +756,7 @@ async def chat_stream(
                                 "attachmentName": "",
                                 "chart_urls": chart_urls,
                                 "sources": sources,
+                                "gmail_connect_url": gmail_connect_url,
                             },
                         ]
                         thread.messages = thread.messages[-80:]
@@ -1091,7 +1101,79 @@ def google_auth(token: GoogleOAuthToken, response: Response, database: Session =
         "token_type": "bearer",
     }
 
+GMAIL_SCOPES = ["https://www.googleapis.com/auth/gmail.readonly"]
 
+
+def _build_gmail_flow() -> Flow:
+    client_config = {
+        "web": {
+            "client_id": os.getenv("GOOGLE_CLIENT_ID"),
+            "client_secret": os.getenv("GOOGLE_CLIENT_SECRET"),
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+    }
+    return Flow.from_client_config(
+        client_config,
+        scopes=GMAIL_SCOPES,
+        redirect_uri=os.getenv(
+            "GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/gmail/callback"
+        ),
+        autogenerate_code_verifier=False,
+    )
+
+
+@app.get("/auth/gmail/connect")
+def gmail_connect(
+    current_user_username: str = Depends(get_current_user),
+    database: Session = Depends(get_db),
+):
+    user = database.query(User).filter(User.username == current_user_username).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+    flow = _build_gmail_flow()
+
+    # Pass current user ID in state so callback knows which row to update
+    # (For production, wrap this in a signed JWT using your SECRET_KEY)
+    state = str(user.id)
+
+    auth_url, _ = flow.authorization_url(
+        access_type="offline",
+        prompt="consent",
+        state=state,
+    )
+    return RedirectResponse(auth_url)
+
+
+@app.get("/auth/gmail/callback")
+def gmail_callback(
+    request: Request,
+    code: str | None = None,
+    state: str | None = None,
+    error: str | None = None,
+    database: Session = Depends(get_db),
+):
+    frontend_url = os.getenv("FRONTEND_URL", "http://localhost:5173")
+
+    if error or not code or not state:
+        return RedirectResponse(f"{frontend_url}/?gmail=error")
+
+    user_id = int(state)
+    user = database.query(User).filter(User.id == user_id).first()
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found.")
+
+    flow = _build_gmail_flow()
+    flow.fetch_token(code=code)
+
+    refresh_token = flow.credentials.refresh_token
+    if not refresh_token:
+        return RedirectResponse(f"{frontend_url}/?gmail=no_refresh_token")
+
+    user.gmail_refresh_token = refresh_token
+    database.commit()
+
+    return RedirectResponse(f"{frontend_url}/?gmail=connected")
 
 def send_otp_email(receiver_email: str, otp: str):
     api_key = os.getenv("BREVO_API_KEY")

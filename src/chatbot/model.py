@@ -1,18 +1,3 @@
-# =============================================================================
-# model.py — SQLAlchemy ORM models for the Holkar chatbot database.
-#
-# Defines the database tables used by the FastAPI backend:
-#
-#   User           — Accounts table (username, password hash, email, OTP,
-#                     verification flag).
-#   ChatThread     — Chat conversation threads, linked to a user, storing
-#                     the thread title and a JSONB array of messages.
-#   ProcessedEmail — Kept for schema compatibility (no longer written to).
-#   ApplicationUpdate — Pydantic model describing a single job application
-#                     update (company, role, status, source, date, notes).
-#
-# All models inherit from `Base` defined in `chatbot.database`.
-# =============================================================================
 from chatbot.database import Base
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy import Column, Integer, String, Boolean, DateTime, Text, UniqueConstraint, ForeignKey
@@ -33,6 +18,7 @@ class User(Base):
     google_sub = Column("google_id", String, unique=True, index=True, nullable=True)
     auth_provider = Column("auth_proiver", String, nullable=False, default="local", server_default="local")
     email_verified = Column(Boolean, default=False, nullable=False, server_default="false")
+    gmail_refresh_token = Column(String, nullable=True)
 
 
 class ChatThread(Base):

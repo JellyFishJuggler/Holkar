@@ -11,6 +11,7 @@ import {
   getHistory,
   getThreads,
   getChartImageUrl,
+  getGmailConnectUrl,
   logout,
   sendChatStream as sendChatStreamRequest,
   updateApplication,
@@ -86,6 +87,7 @@ export default function ChatScreen({ username, onSessionEnd }) {
   const historyRequestRef = useRef(0);
   const forceScrollRef = useRef(true);
   const [showScrollDown, setShowScrollDown] = useState(false);
+  const [gmailToast, setGmailToast] = useState('');
 
   function isNearBottom(element, threshold = 96) {
     return element.scrollHeight - element.scrollTop - element.clientHeight <= threshold;
@@ -177,6 +179,23 @@ export default function ChatScreen({ username, onSessionEnd }) {
       ),
     );
   }, [filteredApplications.length]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('gmail') === 'connected') {
+      setGmailToast('Gmail connected!');
+      params.delete('gmail');
+      const remaining = params.toString();
+      const cleanUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, document.title, cleanUrl);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!gmailToast) return;
+    const timer = setTimeout(() => setGmailToast(''), 4500);
+    return () => clearTimeout(timer);
+  }, [gmailToast]);
 
   useEffect(() => {
     // Guard against StrictMode's development-only double effect.
@@ -523,6 +542,9 @@ export default function ChatScreen({ username, onSessionEnd }) {
             role,
             ...assistantMessage,
             sources: isAssistantRole(role) && Array.isArray(item.sources) ? item.sources : [],
+            gmailConnectUrl: isAssistantRole(role)
+              ? item.gmail_connect_url || item.gmailConnectUrl || ''
+              : '',
             attachmentName: item.attachmentName || '',
           };
         }),
@@ -613,18 +635,71 @@ export default function ChatScreen({ username, onSessionEnd }) {
 
     const typingId = addMessage({
       role: 'ai',
-      content: 'Thinking...',
+      content: '',
       typing: true,
       isSearching: false,
       searchQuery: '',
+      thinkingText: '',
+      toolSteps: [],
     });
     let responseData = null;
     let collectedSources = [];
     const collectedCharts = [];
+    let gmailConnectUrl = '';
+    let collectedThinking = '';
+    let collectedToolSteps = [];
 
     try {
       await sendChatStreamRequest(message, currentThreadId, fileToSend, (event) => {
-        if (event.type === 'tool_start') {
+        if (event.type === 'thinking') {
+          if (typeof event.delta === 'string' && event.delta) {
+            collectedThinking += event.delta;
+            const nextThinking = collectedThinking;
+            setMessages((previous) =>
+              previous.map((item) =>
+                item.id === typingId ? { ...item, thinkingText: nextThinking } : item,
+              ),
+            );
+          }
+        } else if (event.type === 'tool_status') {
+          if (typeof event.tool === 'string' && event.tool) {
+            const nextSteps = [...collectedToolSteps];
+            if (event.status === 'running') {
+              const alreadyRunning = nextSteps.some(
+                (step) => step.tool === event.tool && step.status === 'running',
+              );
+              if (!alreadyRunning) {
+                nextSteps.push({
+                  id: `${event.tool}-${nextSteps.length}`,
+                  tool: event.tool,
+                  status: 'running',
+                });
+              }
+            } else if (event.status === 'done') {
+              let updated = false;
+              for (let i = nextSteps.length - 1; i >= 0; i -= 1) {
+                if (nextSteps[i].tool === event.tool && nextSteps[i].status === 'running') {
+                  nextSteps[i] = { ...nextSteps[i], status: 'done' };
+                  updated = true;
+                  break;
+                }
+              }
+              if (!updated) {
+                nextSteps.push({
+                  id: `${event.tool}-${nextSteps.length}`,
+                  tool: event.tool,
+                  status: 'done',
+                });
+              }
+            }
+            collectedToolSteps = nextSteps;
+            setMessages((previous) =>
+              previous.map((item) =>
+                item.id === typingId ? { ...item, toolSteps: nextSteps } : item,
+              ),
+            );
+          }
+        } else if (event.type === 'tool_start') {
           setMessages((previous) =>
             previous.map((item) =>
               item.id === typingId
@@ -653,17 +728,23 @@ export default function ChatScreen({ username, onSessionEnd }) {
           if (typeof event.url === 'string' && !collectedCharts.includes(event.url)) {
             collectedCharts.push(event.url);
           }
+        } else if (event.type === 'connect_gmail') {
+          if (typeof event.url === 'string' && event.url.trim()) {
+            gmailConnectUrl = event.url.trim();
+          }
         } else if (event.type === 'complete') {
           responseData = event;
         }
       });
 
-      setMessages((previous) => previous.filter((item) => item.id !== typingId));
       if (!responseData) {
+        setMessages((previous) => previous.filter((item) => item.id !== typingId));
         throw new Error('The server closed the response before it was complete.');
       }
-      addMessage({
+      const finalAssistant = {
+        id: typingId,
         role: 'ai',
+        typing: false,
         ...normalizeAssistantMessage(
           responseData.AIMessage,
           [
@@ -674,7 +755,18 @@ export default function ChatScreen({ username, onSessionEnd }) {
           ],
         ),
         sources: Array.isArray(responseData.sources) ? responseData.sources : collectedSources,
-      });
+        gmailConnectUrl:
+          gmailConnectUrl ||
+          (typeof responseData.gmail_connect_url === 'string'
+            ? responseData.gmail_connect_url
+            : '') ||
+          '',
+        thinkingText: collectedThinking,
+        toolSteps: collectedToolSteps,
+      };
+      setMessages((previous) =>
+        previous.map((item) => (item.id === typingId ? finalAssistant : item)),
+      );
     } catch (error) {
       setMessages((previous) => previous.filter((item) => item.id !== typingId));
       appendError(
@@ -852,6 +944,20 @@ export default function ChatScreen({ username, onSessionEnd }) {
       />
 
       <main className="main">
+        {gmailToast && (
+          <div className="toast-notification" role="status" aria-live="polite">
+            <span className="toast-dot" aria-hidden="true" />
+            <span>{gmailToast}</span>
+            <button
+              type="button"
+              className="toast-close"
+              onClick={() => setGmailToast('')}
+              aria-label="Dismiss notification"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <div className="topbar">
           <button
             className="menu-btn"
@@ -1476,26 +1582,49 @@ function MessageRow({ message, continuedAssistant, onResend, onRetry, onChartLoa
   }
 
   if (isAssistantRole(message.role)) {
-    if (!message.typing && !normalizeText(message.content).trim() && (message.chartUrls?.length ?? 0) === 0) return null;
+    if (
+      !message.typing &&
+      !normalizeText(message.content).trim() &&
+      (message.chartUrls?.length ?? 0) === 0 &&
+      !message.gmailConnectUrl
+    ) {
+      return null;
+    }
 
     if (message.typing) {
       return (
         <div className={`chat-msg ai typing${continuedAssistant ? ' continuation' : ''}`}>
+          <ReasoningPanel
+            thinkingText={message.thinkingText}
+            toolSteps={message.toolSteps}
+            isStreaming
+          />
           {message.isSearching && (
             <div className="searching-pill" role="status" aria-live="polite">
               🔍 Searching web for "{message.searchQuery}"...
             </div>
           )}
-          {message.content}
         </div>
       );
     }
+
+    const hasReasoning = Boolean(message.thinkingText) || (message.toolSteps?.length ?? 0) > 0;
 
     return (
       <div
         className={`chat-msg ai${continuedAssistant ? ' continuation' : ''}`}
       >
+        {hasReasoning && (
+          <ReasoningPanel
+            thinkingText={message.thinkingText}
+            toolSteps={message.toolSteps}
+            isStreaming={false}
+          />
+        )}
         <div dangerouslySetInnerHTML={{ __html: renderMarkdown(message.content) }} />
+        {message.gmailConnectUrl && (
+          <GmailConnectCard connectUrl={message.gmailConnectUrl} />
+        )}
         {message.chartUrls?.map((url) => (
           <GeneratedChart key={url} chartUrl={url} onLoad={onChartLoad} />
         ))}
@@ -1556,6 +1685,106 @@ function SourceChips({ sources }) {
         })}
       </ul>
     </details>
+  );
+}
+
+const TOOL_STATUS_LABELS = {
+  search_gmail_emails: 'Searching Gmail',
+  get_job_application: 'Checking tracked applications',
+  log_job_application: 'Logging job application',
+  delete_job_applications: 'Deleting job applications',
+  bulk_update_applications: 'Updating applications',
+  search_career_documents: 'Searching career documents',
+  generate_interview_questions: 'Generating interview questions',
+  analyze_jd_match: 'Analyzing job match',
+  plotly: 'Generating chart',
+  tavily_web_search: 'Searching the web',
+  save_user_memories: 'Saving memory',
+  delete_user_memories_tool: 'Updating memory',
+};
+
+function formatToolLabel(tool, status) {
+  const base =
+    TOOL_STATUS_LABELS[tool] ||
+    String(tool || 'tool')
+      .replace(/_/g, ' ')
+      .replace(/\b\w/g, (char) => char.toUpperCase());
+  return status === 'running' ? `${base}...` : base;
+}
+
+function ReasoningPanel({ thinkingText, toolSteps = [], isStreaming }) {
+  const [expanded, setExpanded] = useState(Boolean(isStreaming));
+  const userToggledRef = useRef(false);
+  const bodyRef = useRef(null);
+
+  useEffect(() => {
+    if (!isStreaming && !userToggledRef.current) {
+      setExpanded(false);
+    }
+  }, [isStreaming]);
+
+  useEffect(() => {
+    if (isStreaming && expanded && bodyRef.current) {
+      bodyRef.current.scrollTop = bodyRef.current.scrollHeight;
+    }
+  }, [thinkingText, toolSteps.length, isStreaming, expanded]);
+
+  const hasBodyContent = Boolean(thinkingText) || toolSteps.length > 0;
+
+  function handleToggle() {
+    userToggledRef.current = true;
+    setExpanded((prev) => !prev);
+  }
+
+  return (
+    <div className="claude-reasoning">
+      <button
+        type="button"
+        className="claude-reasoning-toggle"
+        onClick={handleToggle}
+        aria-expanded={expanded}
+      >
+        <span className={`claude-reasoning-label${isStreaming ? ' shimmer' : ''}`}>
+          {isStreaming ? 'Thinking' : 'Thought process'}
+        </span>
+        <span className="claude-reasoning-chevron" aria-hidden="true">
+          {expanded ? '▾' : '▸'}
+        </span>
+      </button>
+
+      {expanded && hasBodyContent && (
+        <div className="claude-reasoning-body" ref={bodyRef}>
+          {toolSteps.map((step) => (
+            <div key={step.id} className="claude-reasoning-tool-line">
+              {formatToolLabel(step.tool, step.status)}
+            </div>
+          ))}
+          {thinkingText && (
+            <div className="claude-reasoning-text">{thinkingText}</div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function GmailConnectCard({ connectUrl }) {
+  const targetUrl = getGmailConnectUrl(connectUrl);
+  if (!targetUrl) return null;
+
+  return (
+    <div className="gmail-connect-card" role="region" aria-label="Connect Gmail">
+      <p className="gmail-connect-text">
+        To check your emails, I need permission to read your Gmail (read-only).
+      </p>
+      <button
+        type="button"
+        className="gmail-connect-btn"
+        onClick={() => window.location.assign(targetUrl)}
+      >
+        Connect Gmail
+      </button>
+    </div>
   );
 }
 

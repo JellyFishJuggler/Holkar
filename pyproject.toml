@@ -11,9 +11,9 @@
 #   [project.scripts] — Console entry point: `chatbot = "chatbot:main"`.
 #   [build-system]   — Build backend configuration using `uv_build`.
 #
-# NOTE: Gmail OAuth and sync dependencies (google-api-python-client,
-# google-auth-oauthlib) have been removed. google-auth[requests] is retained
-# for verifying Google Sign-In ID tokens in POST /auth/google.
+# NOTE: google-api-python-client / google-auth-oauthlib power the just-in-time
+# read-only Gmail connect flow (src/chatbot/gmail_tool.py, /auth/gmail/*).
+# google-auth[requests] is retained for verifying Google Sign-In ID tokens in POST /auth/google.
 # =============================================================================
 [project]
 name = "chatbot"
@@ -55,6 +55,8 @@ dependencies = [
     "langchain-tavily>=0.2.18",
     "tavily>=1.1.0",
     "google-auth[requests]>=2.62.2",
+    "google-api-python-client>=2.204.1",
+    "google-auth-oauthlib>=1.5.0",
 ]
 
 [project.scripts]

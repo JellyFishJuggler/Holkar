@@ -520,7 +520,11 @@ def log_job_application(
     notes: Annotated[str, "Extra notes, stipend details, or context."] = "",
 ) -> str:
     """Create or update one job application in the user's tracker with full metadata (source, date, track, contact, link, notes)."""
-    resolved_date = normalize_tracker_date(date_applied) or date.today().isoformat()
+    resolved_date = (
+    date.today().isoformat()
+    if not date_applied or date_applied.strip().lower() == "today"
+    else normalize_tracker_date(date_applied)
+    )
     result = upsert_job_application(
         user_id=config["configurable"]["user_id"],
         company=company,

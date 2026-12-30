@@ -41,10 +41,11 @@
 
 Holkar is a full-stack job application tracker and AI career assistant built with **FastAPI, React, PostgreSQL and LangGraph**. Named after Queen Ahilyabai Holkar of Indore — a Holkar queen of India remembered for wise, people-first leadership. Users can:
 
-- Chat with a stateful agent (**Gemini 2.5 Flash**, with an optional local Ollama fallback) that remembers them across conversations
+- Chat with a stateful agent (**Gemini 2.5 Flash**, with an optional local Ollama fallback) that remembers them across conversations, streamed live over SSE (thinking deltas, tool status, charts, web sources)
 - Upload résumés and job descriptions and ask questions grounded in those documents
-- Sync job-application emails from Gmail into a structured tracker
-- Generate charts and analytics from their own application history
+- Track applications in a built-in tracker UI (search, status filter/edit, CSV export) and generate charts from them
+- Connect Gmail just-in-time (read-only OAuth) when the agent needs to search your mail — no background sync, no stored mail beyond the refresh token
+- Research companies on the web (Tavily) for interview prep
 
 Everything lives in a single PostgreSQL database (users, threads, memories, applications, vectors and agent checkpoints). There is no separate vector DB.
 
@@ -58,6 +59,7 @@ Everything lives in a single PostgreSQL database (users, threads, memories, appl
 | **Google Sign-In** | ID-token verification with audience checking and JWT cookie merge against existing local accounts. | One-click sign-in on login / sign up |
 | **Embeddings** | Throttled `gemini-embedding-001` (768-dim) ingestion in batches of 80 chunks via `embed_documents`. | Stays inside Gemini's 100 RPM free-tier limit (no 429s) |
 | **Analytics** | Chart tool built on PostgreSQL, Pandas, Matplotlib and Seaborn that renders PNGs and serves them through FastAPI `StaticFiles`. | Charts appear inline in chat |
+| **Just-in-time Gmail** | `search_gmail_emails` tool returns a sentinel when no refresh token is stored; the stream handler converts it to a `connect_gmail` SSE event and the UI renders an inline permission card linking to the OAuth flow. | Gmail is connected only when needed, read-only |
 
 **Thread load times** (measured on localhost against Neon, so they include the India-to-DB round trip):
 
@@ -74,7 +76,7 @@ Everything lives in a single PostgreSQL database (users, threads, memories, appl
 <details>
 <summary><b>Authentication and account management</b></summary>
 
-- Email signup with a 4-digit OTP sent through Brevo
+- Email signup with a 4-digit OTP sent through Brevo, plus Google Sign-In (`POST /auth/google`, ID-token verification merged against existing local accounts)
 - JWT auth in HTTP-only cookies (`SameSite=Lax`, `Secure` in production)
 - Login, logout and full account deletion
 
@@ -86,6 +88,16 @@ Everything lives in a single PostgreSQL database (users, threads, memories, appl
 - Persistent, independent conversation threads backed by LangGraph checkpoints
 - Sidebar thread switching, message retry and file attachments
 - Markdown rendering with inline chart previews
+- Live SSE streaming (`POST /chat/stream`): `thinking` deltas, `tool_status`, `tool_start`/`tool_end` (web sources), `chart`, `connect_gmail`, then a final `complete` event
+- Inline **Connect Gmail** permission card on the assistant message when the agent needs mail access; success toast via `?gmail=connected` (param cleaned with `history.replaceState`)
+
+</details>
+
+<details>
+<summary><b>Application tracker</b></summary>
+
+- In-app table (`/api/applications`): search, status filter, inline status edits, delete, CSV export
+- Agent tools log, update (bulk), delete and summarize applications; dedupe/merge logic in `job_application_merge.py`
 
 </details>
 
@@ -118,6 +130,9 @@ Everything lives in a single PostgreSQL database (users, threads, memories, appl
 | `log_job_application` | Creates or updates a tracked application |
 | `get_job_application` | Lists applications with status filter, days elapsed and suggested next step |
 | `plotly` | Charts for status, companies, sources and timelines (rendered with Matplotlib and Seaborn) |
+| `tavily_web_search` | Web research with source citations (rendered as source chips in chat) |
+| `search_gmail_emails` | Read-only Gmail search (interviews, offers, recruiter replies); emits a `connect_gmail` SSE event via the UI card when Gmail is not yet connected |
+| `delete_job_applications` / `bulk_update_applications` | Filtered deletion and bulk status/field updates of tracked applications |
 | `save_user_memories` | Saves relevant facts and preferences |
 | `delete_user_memories_tool` | Deletes stored memories on request |
 
@@ -133,16 +148,23 @@ flowchart TD
     API --> Static["StaticFiles /charts<br/>generated PNGs"]
     API --> Agent["LangGraph agent<br/>llmchatbot ⇄ tools"]
     API --> RAG["RAG pipeline"]
+    API --> Gmail["Gmail OAuth (read-only)<br/>/auth/gmail/connect → callback<br/>refresh token on User row"]
 
     Agent --> LLM["Gemini 2.5 Flash<br/>(optional Ollama fallback)"]
     Agent --> CP[("PostgresSaver<br/>checkpoints")]
-    Agent --> Tools["Tools: RAG retrieval, job tracker,<br/>long-term memory, chart generation"]
+    Agent --> Tools["Tools: RAG, tracker, memory, charts,<br/>Tavily web search, Gmail search"]
+    Agent -.->|"SSE events: thinking, tool_status,<br/>tool_start/end, chart, connect_gmail, complete"| UI
 
+    Tools -->|"no token? sentinel"| Gmail
     RAG --> Emb["gemini-embedding-001<br/>768 dims, batched"]
     Emb --> DB
 ```
 
 The agent is a small state graph, `llmchatbot → tools → llmchatbot`, with a conditional edge that only routes through tools when the model asks for one. Every operation (threads, memories, vectors, applications) is scoped to the authenticated user.
+
+**Streaming:** `POST /chat/stream` runs the graph in a worker thread with a `_ToolEventHandler` callback that pushes events onto an asyncio queue; the endpoint forwards them as SSE and, on the `complete` event, persists the assistant message (including `chart_urls`, `sources`, `gmail_connect_url`) to the `chat_threads.messages` JSONB cache. The non-streaming `POST /chat` returns the same reply in one JSON response.
+
+**Gmail (just-in-time):** `search_gmail_emails` (`src/chatbot/gmail_tool.py`) uses the user's stored refresh token. With no token it returns a `CONNECT_GMAIL:/auth/gmail/connect` sentinel; the tool-end handler turns that into a `connect_gmail` SSE event and the frontend renders a Connect Gmail card that redirects to the OAuth flow. The callback stores the refresh token and redirects back to `FRONTEND_URL?gmail=connected`.
 
 ---
 
@@ -201,6 +223,14 @@ ENV=production
 # Google Sign-In (OAuth 2.0 Web client ID; served to the frontend via GET /config)
 GOOGLE_CLIENT_ID=your-google-oauth-client-id.apps.googleusercontent.com
 
+# Gmail read-only OAuth (just-in-time connect; same Google Cloud OAuth client)
+GOOGLE_CLIENT_SECRET=your-google-oauth-client-secret
+GOOGLE_REDIRECT_URI=http://localhost:8000/auth/gmail/callback
+FRONTEND_URL=http://localhost:5173
+
+# Web search tool
+TAVILY_API_KEY=your-tavily-api-key
+
 # Optional: Google Sheets import
 GOOGLE_APPLICATION_CREDENTIALS=credentials/google-sheets-service-account.json
 ```
@@ -209,7 +239,7 @@ GOOGLE_APPLICATION_CREDENTIALS=credentials/google-sheets-service-account.json
 > - `DATABASE_URL` accepts `postgres://` and `postgresql://` and is normalized to the psycopg driver.
 > - Legacy `GEMINI_API_KEY` and `SECRET_KEY` still work as fallbacks.
 > - Set `ENV=production` on HTTPS hosts to enable `Secure` cookies.
-> - Gmail and Sheets credentials are only needed for those integrations.
+> - Gmail credentials (`GOOGLE_CLIENT_SECRET` etc.) are only needed for the just-in-time Gmail connect flow; Sheets credentials only for the importer.
 
 ### 4. Import existing applications from Google Sheets *(optional)*
 
@@ -251,6 +281,12 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
 | `POST` | `/logout` | — | Clears the auth cookie |
 | `GET` | `/me` | 🍪 | Current user |
 | `POST` | `/chat` | 🍪 | Sends a message (optional attachment); returns the agent reply and chart URL |
+| `POST` | `/chat/stream` | 🍪 | Streaming chat (SSE): `thinking`, `tool_status`, `tool_start`/`tool_end`, `chart`, `connect_gmail`, `complete` |
+| `GET` | `/api/applications` | 🍪 | Lists tracked applications |
+| `PATCH` | `/api/applications/{app_id}` | 🍪 | Updates an application (e.g. status) inline |
+| `DELETE` | `/api/applications/{app_id}` | 🍪 | Deletes a tracked application |
+| `GET` | `/auth/gmail/connect` | 🍪 | Starts read-only Gmail OAuth (user id passed as `state`) |
+| `GET` | `/auth/gmail/callback` | — | Exchanges the code, stores the refresh token, redirects to `FRONTEND_URL?gmail=connected` |
 | `POST` | `/library/upload` | 🍪 | Uploads, chunks, embeds and indexes a PDF or TXT file |
 | `GET` | `/library` | 🍪 | Lists the user's indexed documents |
 | `DELETE` | `/library/{filename}` | 🍪 | Removes a document and its vector chunks |
@@ -282,8 +318,8 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
 │   └── src/
 │       ├── App.jsx               # Session restore and routing
 │       ├── api.js                # API wrappers
-│       ├── components/           # AuthScreen, OtpScreen, ChatScreen, Library
-│       └── utils/                # Markdown renderer, text/chart normalization
+│       ├── components/           # AuthScreen, OtpScreen, ChatScreen (chat, tracker, profile), Landing, demo
+│       └── utils/                # Markdown renderer, text/chart normalization, analytics
 │
 └── src/chatbot/
     ├── api.py                    # Routes, auth, Google Sign-In
@@ -292,11 +328,16 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
     ├── date_utils.py             # Application date normalization
     ├── job_application_merge.py  # Dedupe and merge logic
     ├── model.py                  # SQLAlchemy models
-    ├── llm_model.py              # LangGraph agent and LLM fallback
+    ├── llm_model.py              # LangGraph agent, SSE event handler, LLM fallback
+    ├── gmail_tool.py             # Read-only Gmail search tool (JIT connect sentinel)
     ├── memory.py                 # Long-term user memory
+    ├── chat_errors.py            # Chat error payload mapping
+    ├── checkpoint_pruning.py     # LangGraph checkpoint cleanup
     └── llm/
         ├── rag.py                # Chunking, embeddings, pgvector retrieval
-        └── tools.py              # RAG, JD match, tracker, memory, chart tools
+        └── tools.py              # RAG, JD match, tracker, memory, chart, web-search tools
+
+├── tests/                        # pytest: chat errors, checkpoint pruning, job-application merge
 ```
 
 ---
@@ -320,7 +361,9 @@ uvicorn src.chatbot.api:app --host 0.0.0.0 --port $PORT
 | `JWT_SECRET_KEY` | Signs JWT auth cookies |
 | `BREVO_API_KEY` | OTP email delivery |
 | `SMTP_EMAIL` | Verified sender address |
-| `GOOGLE_CLIENT_ID` | Google Sign-In OAuth 2.0 client ID (served to the frontend at runtime via `GET /config`) *(optional)* |
+| `GOOGLE_CLIENT_ID` | Google Sign-In *and* Gmail OAuth client ID (served to the frontend at runtime via `GET /config`) *(optional)* |
+| `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` / `FRONTEND_URL` | Gmail read-only OAuth flow *(optional)* |
+| `TAVILY_API_KEY` | Web search tool *(optional)* |
 | `ENV` | `production` enables `Secure` cookies on HTTPS |
 | `LANGSMITH_TRACING` / `LANGSMITH_API_KEY` | LangSmith tracing *(optional)* |
 
@@ -328,12 +371,10 @@ uvicorn src.chatbot.api:app --host 0.0.0.0 --port $PORT
 
 ## Roadmap
 
-- [ ] **In-app tracker UI:** application table with search, status filter, inline edits and CSV export (`GET /applications`, `PATCH /applications/{id}`)
-- [ ] **Chart polish:** month/week grouping in the chart tool and no redundant Markdown image links in replies
-- [ ] **Web search:** Tavily-backed company research for interview prep
+- [ ] **Chart polish:** month/week grouping in the chart tool
 - [ ] **Token-aware chunking** instead of fixed-word splitting
 - [ ] **Auth throttling:** rate limiting on `/signup` and `/verify-otp`
-- [ ] **Automated tests and CI** for the API and Gmail classification
+- [ ] **CI:** run the existing `tests/` suite on every push
 
 ---
 
@@ -348,5 +389,5 @@ uvicorn src.chatbot.api:app --host 0.0.0.0 --port $PORT
 | Embeddings and vectors | `gemini-embedding-001`, PostgreSQL, pgvector |
 | Data and charts | Pandas, NumPy, Matplotlib, Seaborn |
 | Auth | JWT cookies, Brevo OTP |
-| Integrations | Google Sign-In, Google Sheets |
+| Integrations | Google Sign-In, Gmail (read-only, just-in-time), Google Sheets, Tavily web search |
 | Deployment | Docker, Render, Railway, Fly.io, Hugging Face Spaces |

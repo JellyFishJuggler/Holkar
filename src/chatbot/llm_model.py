@@ -15,6 +15,7 @@ from typing import Optional
 
 from src.chatbot.llm.rag import retrieve_context
 from src.chatbot.llm.tools import plotly, search_career_documents, log_job_application, get_job_application, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search
+from chatbot.gmail_tool import GMAIL_CONNECT_SENTINEL, GMAIL_CONNECT_URL, search_gmail_emails
 from src.chatbot.memory import get_memory, delete_user_memories, add_memory
 from src.chatbot.checkpoint_pruning import (
     CHECKPOINTS_TO_RETAIN_QUERY,
@@ -40,9 +41,15 @@ load_dotenv()
 
 DB_URL = os.getenv("DATABASE_URL")
 
-tools = [plotly, search_career_documents, log_job_application, get_job_application, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search]
+tools = [plotly, search_career_documents, log_job_application, get_job_application, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search, search_gmail_emails]
 
-gemini_llm = ChatGoogleGenerativeAI(model='gemini-2.5-flash', temperature=0)
+gemini_llm = ChatGoogleGenerativeAI(
+    model="gemini-2.5-flash",
+    temperature=0,
+    thinking_budget=1024,
+    include_thoughts=True,
+    streaming=True,
+)
 gemini_llm = gemini_llm.bind_tools(tools)
 
 ollama_llm = ChatOllama(model='qwen2.5:7b', temperature=0)
@@ -324,7 +331,8 @@ def chatResponse(state: State, config: RunnableConfig) -> dict:
                         "preferences, constraints, decisions, and unresolved requests."
                     ),
                     HumanMessage(content=summary_text),
-                ]
+                ],
+                config={"callbacks": []},
             )
             thread_summary = extract_text(summary_result.content).strip()
         except Exception as exc:
@@ -373,7 +381,8 @@ Rules:
 - For casual greetings (like "hi", "hello"), respond naturally without calling tools.
 - If you are not sure about anything in the user's tracker, retrieve it with your tools; for changes, use the available tracker tools (including `bulk_update_applications` for many-at-once status changes). Never tell the user to query a database, table, or command line themselves.
 - Use the tavily search engine tool for any web search queries. Do not provide any web search results without using the tool.
-- Never include markdown image tags like ![chart](/charts/...) or raw chart JSON in replies; the chart is rendered automatically."""
+- Never include markdown image tags like ![chart](/charts/...) or raw chart JSON in replies; the chart is rendered automatically.
+- When the user asks about their emails (interviews, job applications, offers, or recruiter replies) regarding any new job opportunities or asking specificially about any company, if asked of any company then just ensure first if it exists in the databse or not then call `search_gmail_emails`. If the company asked doesn't exist in the database, gracefully inform user regarding that such company is not logged into the system but regardless fetch for such company and provide information if it exists in the email."""
     SYSTEM += summary_header
 
     result = llm.invoke([SystemMessage(content=SYSTEM)] + context_messages)
@@ -553,9 +562,21 @@ def extract_text(content) -> str:
     if isinstance(content, str):
         return content
     if isinstance(content, list):
-        return "".join(block.get("text","") if isinstance(block, dict) else str(block) for block in content)
-    if isinstance(content,dict):
+        parts = []
+        for block in content:
+            if isinstance(block, dict):
+                if block.get("type") in ("thinking", "reasoning") or block.get("thought") is True:
+                    continue
+                if isinstance(block.get("text"), str):
+                    parts.append(block["text"])
+            else:
+                parts.append(str(block))
+        return "".join(parts)
+    if isinstance(content, dict):
+        if content.get("type") in ("thinking", "reasoning") or content.get("thought") is True:
+            return ""
         return content.get("text", str(content))
+    return "" if content is None else str(content)
     return str(content)
 
 
@@ -663,6 +684,53 @@ def _extract_web_sources(output):
     return sources
 
 
+def _gmail_connect_url_from_output(output) -> Optional[str]:
+    content = output.content if hasattr(output, "content") else output
+    if isinstance(content, list):
+        content = "\n".join(
+            item.get("text", "") if isinstance(item, dict) else str(item) for item in content
+        )
+    if isinstance(content, str) and GMAIL_CONNECT_SENTINEL in content:
+        return GMAIL_CONNECT_URL
+    return None
+
+
+def _gmail_connect_url_from_messages(messages) -> Optional[str]:
+    latest_user_message = max(
+        (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1
+    )
+    for message in messages[latest_user_message + 1:]:
+        if isinstance(message, ToolMessage) and _gmail_connect_url_from_output(message):
+            return GMAIL_CONNECT_URL
+    return None
+
+
+def _extract_thinking_delta(chunk: Any) -> str:
+    """Extract reasoning/thought text from a streaming LLM chunk, if present."""
+    message = getattr(chunk, "message", None)
+    content = getattr(message, "content", None)
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if not isinstance(block, dict):
+                continue
+            block_type = block.get("type")
+            if block_type in ("thinking", "reasoning"):
+                delta = block.get("thinking") or block.get("text") or ""
+                if isinstance(delta, str) and delta:
+                    parts.append(delta)
+            elif block.get("thought") is True and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+        return "".join(parts)
+    if isinstance(content, dict):
+        if content.get("type") in ("thinking", "reasoning"):
+            delta = content.get("thinking") or content.get("text") or ""
+            return delta if isinstance(delta, str) else ""
+        if content.get("thought") is True and isinstance(content.get("text"), str):
+            return content["text"]
+    return ""
+
+
 class _ToolEventHandler(BaseCallbackHandler):
     def __init__(self, loop, event_queue):
         self.loop = loop
@@ -672,6 +740,17 @@ class _ToolEventHandler(BaseCallbackHandler):
 
     def _emit(self, event):
         self.loop.call_soon_threadsafe(self.event_queue.put_nowait, event)
+
+    def on_llm_new_token(
+        self,
+        token: str,
+        *,
+        chunk: Any = None,
+        **kwargs: Any,
+    ) -> None:
+        thinking_delta = _extract_thinking_delta(chunk)
+        if thinking_delta:
+            self._emit({"type": "thinking", "delta": thinking_delta})
 
     def on_tool_start(
         self,
@@ -688,6 +767,9 @@ class _ToolEventHandler(BaseCallbackHandler):
 
         with self._lock:
             self._active_tools[run_id] = tool_name
+        print(f"[TOOL CALL] {tool_name}", flush=True)
+        self._emit({"type": "tool_status", "tool": tool_name, "status": "running"})
+
         if tool_name != "tavily_web_search":
             return
 
@@ -703,12 +785,24 @@ class _ToolEventHandler(BaseCallbackHandler):
     def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
         with self._lock:
             tool_name = self._active_tools.pop(run_id, None)
+        if tool_name:
+            self._emit({"type": "tool_status", "tool": tool_name, "status": "done"})
         if tool_name == "tavily_web_search":
             self._emit({"type": "tool_end", "sources": _extract_web_sources(output)})
         elif tool_name == "plotly":
             chart_url = _chart_url_from_tool_message(output)
             if chart_url:
                 self._emit({"type": "chart", "url": chart_url})
+        elif tool_name == "search_gmail_emails":
+            connect_url = _gmail_connect_url_from_output(output)
+            if connect_url:
+                self._emit({"type": "connect_gmail", "url": connect_url})
+
+    def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
+        with self._lock:
+            tool_name = self._active_tools.pop(run_id, None)
+        if tool_name:
+            self._emit({"type": "tool_status", "tool": tool_name, "status": "done"})
 
 
 def _invoke_chat_graph(
@@ -818,6 +912,7 @@ async def _streamResponseChatBot(
         "AIMessage": response_text,
         "chart_urls": chart_urls,
         "chart_url": chart_urls[0] if chart_urls else None,
+        "gmail_connect_url": _gmail_connect_url_from_messages(messages),
     }
 
 def delete_user_checkpoints(thread_ids: list[str]):

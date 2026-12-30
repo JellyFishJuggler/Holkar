@@ -609,6 +609,85 @@ button.submit-btn:focus-visible {
   line-height: 1.5;
 }
 
+.claude-reasoning {
+  margin: 0 0 8px;
+  padding: 0;
+  font-style: normal;
+}
+
+.claude-reasoning-toggle {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  color: var(--text-muted);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  transition: color var(--transition-short);
+}
+
+.claude-reasoning-toggle:hover {
+  color: var(--text);
+}
+
+.claude-reasoning-label.shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--text-muted) 0%,
+    var(--text-muted) 35%,
+    var(--text) 50%,
+    var(--text-muted) 65%,
+    var(--text-muted) 100%
+  );
+  background-size: 200% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: claude-shimmer 1.8s linear infinite;
+}
+
+@keyframes claude-shimmer {
+  0% { background-position: 100% 0; }
+  100% { background-position: -100% 0; }
+}
+
+.claude-reasoning-chevron {
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.claude-reasoning-body {
+  margin-top: 6px;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.claude-reasoning-tool-line {
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--text-muted);
+}
+
+.claude-reasoning-text {
+  white-space: pre-wrap;
+  margin-top: 4px;
+}
+
+.claude-reasoning-text:first-child {
+  margin-top: 0;
+}
+
 .source-dropdown {
   margin-top: 12px;
   color: var(--text-muted);
@@ -660,6 +739,95 @@ button.submit-btn:focus-visible {
   font-size: 12px;
   margin-top: 6px;
   text-align: center;
+}
+
+.gmail-connect-card {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-input);
+  background: var(--bg-muted);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  max-width: 520px;
+}
+
+.gmail-connect-text {
+  margin: 0;
+  font-size: 13.5px;
+  line-height: 1.45;
+  color: var(--text);
+  flex: 1 1 240px;
+}
+
+.gmail-connect-btn {
+  appearance: none;
+  border: 0;
+  border-radius: var(--radius-pill);
+  padding: 7px 14px;
+  background: var(--primary);
+  color: var(--bg);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background var(--transition-short), opacity var(--transition-short);
+}
+
+.gmail-connect-btn:hover {
+  background: var(--primary-hover);
+}
+
+.gmail-connect-btn:focus-visible {
+  outline: none;
+  box-shadow: var(--focus-ring);
+}
+
+.toast-notification {
+  position: fixed;
+  top: 18px;
+  right: 20px;
+  z-index: 1200;
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-input);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow-card);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.toast-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--success);
+  flex-shrink: 0;
+}
+
+.toast-close {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 12px;
+  line-height: 1;
+  padding: 2px 4px;
+  margin-left: 2px;
+  border-radius: 4px;
+}
+
+.toast-close:hover {
+  color: var(--text);
 }
 .chat-msg.error {
   align-self: center;

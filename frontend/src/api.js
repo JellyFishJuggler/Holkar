@@ -250,11 +250,19 @@ export function getLibrary() {
   return request('/library');
 }
 
-export function getChartImageUrl(path) {
+function resolveApiUrl(path) {
   if (!path) return '';
   if (/^https?:\/\//i.test(path)) return path;
   const normalized = path.startsWith('/') ? path : `/${path}`;
   return `${API_URL}${normalized}`;
+}
+
+export function getChartImageUrl(path) {
+  return resolveApiUrl(path);
+}
+
+export function getGmailConnectUrl(path) {
+  return resolveApiUrl(path);
 }
 
 export function deleteChartFile(chartUrl) {
