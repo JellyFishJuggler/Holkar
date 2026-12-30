@@ -30,6 +30,7 @@ from chatbot.llm.rag import delete_user_docs as rag_db
 from chatbot.memory import delete_user_memories as memory_db
 from chatbot.llm.rag import DocumentChunk
 from src.chatbot.memory import extract_and_save_memory, extract_conversation_memories
+from src.mcp_server import mcp, mcp_http_app
 from src.chatbot.llm.rag import ingest_text
 
 from google_auth_oauthlib.flow import Flow
@@ -68,7 +69,8 @@ async def lifespan(_app: FastAPI):
     _cleanup_expired_charts()
     task = asyncio.create_task(_chart_cleanup_loop())
     try:
-        yield
+        async with mcp.session_manager.run():
+            yield
     finally:
         task.cancel()
 
@@ -313,6 +315,22 @@ if (FRONTEND_DIST / "assets").is_dir():
 
 CHARTS_DIR.mkdir(parents=True, exist_ok=True)
 app.mount("/charts", StaticFiles(directory=str(CHARTS_DIR)), name="charts")
+
+# Remote MCP server (streamable-http, Bearer-JWT authenticated; see src/mcp_server.py)
+# Rewrite bare /mcp -> /mcp/ in-scope so clients configured with the exact
+# endpoint URL are served directly instead of a 307 redirect from the mount.
+class _MCPPathRewriteMiddleware:
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") == "/mcp":
+            scope = {**scope, "path": "/mcp/"}
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_MCPPathRewriteMiddleware)
+app.mount("/mcp", mcp_http_app)
 
 SECRET_KEY = os.getenv("JWT_SECRET_KEY") or os.getenv("SECRET_KEY")
 if not SECRET_KEY:
