@@ -1,4 +1,13 @@
 from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def today_ist() -> date:
+    """Today's date in IST — the tracker always dates applications in IST,
+    regardless of the server's local timezone."""
+    return datetime.now(IST).date()
 
 
 _GOOGLE_SHEETS_EPOCH = date(1899, 12, 30)
@@ -56,8 +65,24 @@ def normalize_tracker_date(value: object) -> str | None:
     for date_format in formats_without_year:
         try:
             parsed = datetime.strptime(text, date_format).date()
-            return parsed.replace(year=date.today().year).isoformat()
+            return parsed.replace(year=today_ist().year).isoformat()
         except ValueError:
             continue
 
     raise ValueError(f"Unsupported date format: {value!r}")
+
+
+def resolve_applied_date(value: object = "") -> str:
+    """Resolve an application date for saving: empty/'today' -> today (IST);
+    any future date (e.g. an LLM guessing next January on Dec 31) is clamped
+    back to today (IST) so a row can never be dated in the future.
+    """
+    today = today_ist()
+    if value is None or (isinstance(value, str) and value.strip().lower() in ("", "today")):
+        return today.isoformat()
+    normalized = normalize_tracker_date(value)
+    if normalized is None:
+        return today.isoformat()
+    if date.fromisoformat(normalized) > today:
+        return today.isoformat()
+    return normalized

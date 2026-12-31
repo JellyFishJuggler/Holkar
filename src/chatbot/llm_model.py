@@ -14,7 +14,8 @@ from typing_extensions import TypedDict, Annotated
 from typing import Optional
 
 from src.chatbot.llm.rag import retrieve_context
-from src.chatbot.llm.tools import plotly, search_career_documents, log_job_application, get_job_application, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search
+from src.chatbot.llm.tools import plotly, search_career_documents, log_job_application, get_job_application, get_application_stats, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search
+from src.chatbot.date_utils import today_ist
 from chatbot.gmail_tool import GMAIL_CONNECT_SENTINEL, GMAIL_CONNECT_URL, search_gmail_emails
 from src.chatbot.memory import get_memory, delete_user_memories, add_memory
 from src.chatbot.checkpoint_pruning import (
@@ -41,7 +42,7 @@ load_dotenv()
 
 DB_URL = os.getenv("DATABASE_URL")
 
-tools = [plotly, search_career_documents, log_job_application, get_job_application, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search, search_gmail_emails]
+tools = [plotly, search_career_documents, log_job_application, get_job_application, get_application_stats, generate_interview_questions, analyze_jd_match, save_user_memories, delete_user_memories_tool, delete_job_applications, bulk_update_applications, tavily_web_search, search_gmail_emails]
 
 gemini_llm = ChatGoogleGenerativeAI(
     model="gemini-2.5-flash",
@@ -156,6 +157,43 @@ def _tool_call_group_is_signed(message) -> bool:
     return False
 
 
+def _content_is_empty(content) -> bool:
+    """True when a message carries no payload Gemini could send as a Content
+    part (None/blank string, or a list of only blank text blocks)."""
+    if content is None:
+        return True
+    if isinstance(content, str):
+        return not content.strip()
+    if isinstance(content, list):
+        return all(
+            not (isinstance(block, dict) and (block.get("text") or block.get("type") not in (None, "text")))
+            and not (isinstance(block, str) and block.strip())
+            for block in content
+        )
+    return False
+
+
+def _sanitize_empty_contents(messages: list) -> list:
+    """Drop empty Human/AI messages and give empty ToolMessages a placeholder.
+
+    langchain_google_genai strips SystemMessage into system_instruction, so
+    a context of only empty messages reaches Gemini as contents=[] and it
+    raises 'contents are required'. Empty tool results must stay (the
+    tool-call group needs its response) but need non-empty content.
+    """
+    result = []
+    for msg in messages:
+        if isinstance(msg, ToolMessage) and _content_is_empty(msg.content):
+            result.append(msg.model_copy(update={"content": "(empty result)"}))
+        elif isinstance(msg, AIMessage) and getattr(msg, "tool_calls", None):
+            result.append(msg)  # function-call part is the payload, text may be empty
+        elif isinstance(msg, (HumanMessage, AIMessage)) and _content_is_empty(msg.content):
+            continue
+        else:
+            result.append(msg)
+    return result
+
+
 def _sanitize_context_messages(messages: list) -> list:
     """Return a Gemini-safe message window.
 
@@ -227,7 +265,7 @@ def _sanitize_context_messages(messages: list) -> list:
             continue
         break
 
-    return result
+    return _sanitize_empty_contents(result)
 
 
 def _sanitize_orphaned_tool_calls(messages: list) -> list:
@@ -342,6 +380,27 @@ def chatResponse(state: State, config: RunnableConfig) -> dict:
     context_messages = _sanitize_context_messages(
         _sanitize_orphaned_tool_calls(messages[-10:])
     )
+    # Guard: never invoke Gemini with an empty contents payload (SystemMessage
+    # is extracted into system_instruction by langchain_google_genai).
+    _has_payload = any(
+        not isinstance(m, SystemMessage)
+        and (getattr(m, "tool_calls", None) or not _content_is_empty(m.content))
+        for m in context_messages
+    )
+    if not _has_payload:
+        print(
+            f"[CHAT] empty/invalid context_messages after sanitize "
+            f"(raw_count={len(messages)}, sanitized_count={len(context_messages)}, "
+            f"types={[type(m).__name__ for m in context_messages]})"
+        )
+        latest_human = next(
+            (m for m in reversed(messages)
+             if isinstance(m, HumanMessage) and not _content_is_empty(m.content)),
+            None,
+        )
+        if latest_human is None:
+            return {"messages": [AIMessage(content="I didn't receive a message to respond to. Please try again.")]}
+        context_messages = [latest_human]
     summary_header = (
         f"\n\nRolling conversation summary:\n{thread_summary}"
         if thread_summary
@@ -362,6 +421,8 @@ def chatResponse(state: State, config: RunnableConfig) -> dict:
 
     SYSTEM = f"""You are a career and interview preparation assistant.
 
+Today's date is {today_ist().isoformat()} (IST). When the user does not give an application date, use today; never use a future date for date_applied.
+
 Known user memories and uploaded documents:
 {user_memories}
 
@@ -369,6 +430,7 @@ Rules:
 - Use your tools whenever the user asks about detailed contents of their resume, skills, projects, JD match, interview practice, or tracking/listing job applications.
 - Whenever the user asks to show, create, or display a chart, graph, or visualization of their application tracker, always call the `plotly` tool, even if you have already retrieved the underlying counts with another tool.
 - Never claim that a chart was generated or rendered unless the `plotly` tool returned successfully.
+- For application counts/totals, breakdowns by status/source/track, percentages, or success/response rates, ALWAYS call `get_application_stats` and report its exact SQL-computed numbers. Never count or estimate totals from rows returned by `get_job_application` (row listing is capped, so manual counting undercounts).
 - For application submission counts, filter only on `date_applied`; for recently updated statuses, filter only on `updated_at`. Never combine these date ranges.
 - You may directly reference high-level facts listed in the known user memories above (such as uploaded filenames and document summaries).
 - Never claim you saved, updated, or retrieved an application or deeper resume detail without calling the appropriate tool first.

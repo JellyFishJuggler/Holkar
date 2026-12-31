@@ -21,7 +21,8 @@ TAVILY_API = os.getenv("TAVILY_API_KEY")
 client = TavilyClient(api_key=TAVILY_API)
 
 from chatbot.database import Base, engine, sessionMaker
-from src.chatbot.date_utils import normalize_tracker_date
+from sqlalchemy import func
+from src.chatbot.date_utils import normalize_tracker_date, resolve_applied_date, today_ist
 from src.chatbot.job_application_merge import (
     application_matches_delete_filters,
     companies_match,
@@ -100,7 +101,8 @@ def upsert_job_application(
         raise ValueError("user_id, company, and role must be non-empty")
 
     now_time = source_updated_at.strip() or datetime.now().strftime("%Y-%m-%d %H:%M")
-    normalized_date = normalize_tracker_date(date_applied)
+    # Never persist a future applied date: empty -> today (IST), future -> clamped to today.
+    normalized_date = resolve_applied_date(date_applied)
     normalized_follow_up_date = normalize_tracker_date(follow_up_date)
     resolved_track = role_track.strip() or _detect_role_track(clean_role)
 
@@ -242,7 +244,7 @@ def _compute_next_action(status: str, date_applied: Optional[str]) -> str:
             normalized_date = normalize_tracker_date(date_applied)
             if normalized_date is None:
                 return "Wait for response"
-            days = (date.today() - date.fromisoformat(normalized_date)).days
+            days = (today_ist() - date.fromisoformat(normalized_date)).days
             if days >= 14:
                 return "Send polite follow-up"
         except ValueError:
@@ -520,11 +522,7 @@ def log_job_application(
     notes: Annotated[str, "Extra notes, stipend details, or context."] = "",
 ) -> str:
     """Create or update one job application in the user's tracker with full metadata (source, date, track, contact, link, notes)."""
-    resolved_date = (
-    date.today().isoformat()
-    if not date_applied or date_applied.strip().lower() == "today"
-    else normalize_tracker_date(date_applied)
-    )
+    resolved_date = resolve_applied_date(date_applied)
     result = upsert_job_application(
         user_id=config["configurable"]["user_id"],
         company=company,
@@ -545,6 +543,101 @@ def log_job_application(
     )
 
 
+def _filtered_applications_query(
+    conn,
+    userid: str,
+    *,
+    status_filter: str = "",
+    role_track: str = "",
+    company: str = "",
+    source: str = "",
+    applied_date_from: str = "",
+    applied_date_to: str = "",
+    updated_date_from: str = "",
+    updated_date_to: str = "",
+):
+    """Base filtered query shared by row listing and SQL aggregation."""
+    q = conn.query(JobApplication).filter(JobApplication.user_id == userid)
+    if status_filter.lower() == "active":
+        q = q.filter(~JobApplication.status.in_(["Rejected", "Ghosted", "Withdrawn"]))
+    elif status_filter.strip():
+        q = q.filter(JobApplication.status.ilike(status_filter.strip()))
+    if role_track.strip():
+        q = q.filter(JobApplication.role_track.ilike(role_track.strip()))
+    if company.strip():
+        q = q.filter(JobApplication.company.ilike(f"%{company.strip()}%"))
+    if source.strip():
+        q = q.filter(JobApplication.source.ilike(source.strip()))
+    for field, start_value, end_value in (
+        (JobApplication.date_applied, applied_date_from, applied_date_to),
+        (JobApplication.updated_at, updated_date_from, updated_date_to),
+    ):
+        if start_value.strip():
+            q = q.filter(field >= normalize_tracker_date(start_value))
+        if end_value.strip():
+            end_date = normalize_tracker_date(end_value)
+            q = q.filter(field <= (end_date + " 23:59" if field is JobApplication.updated_at else end_date))
+    return q
+
+
+@tool
+def get_application_stats(
+    config: RunnableConfig,
+    status_filter: Annotated[str, "Optional status filter (e.g. 'Applied', 'Interview') or 'active' to exclude Rejected/Ghosted/Withdrawn. Empty counts all."] = "",
+    role_track: Annotated[str, "Optional track filter: 'AI/ML', 'Data', 'Software', 'UX/Design', 'Product/Biz', 'Other'."] = "",
+    company: Annotated[str, "Optional case-insensitive company name search."] = "",
+    source: Annotated[str, "Optional application source/portal filter, such as Gmail, LinkedIn, or Referral."] = "",
+    applied_date_from: Annotated[str, "Optional inclusive start date for date_applied (YYYY-MM-DD)."] = "",
+    applied_date_to: Annotated[str, "Optional inclusive end date for date_applied (YYYY-MM-DD)."] = "",
+    updated_date_from: Annotated[str, "Optional inclusive start date for updated_at (YYYY-MM-DD)."] = "",
+    updated_date_to: Annotated[str, "Optional inclusive end date for updated_at (YYYY-MM-DD)."] = "",
+) -> str:
+    """Exact tracker counts computed in SQL (COUNT + GROUP BY) — ALWAYS use this for totals, breakdowns, percentages, or success/response rates. Never count rows returned by get_job_application (it caps rows at 200-500, so manual counting undercounts). Optional filters scope the counts exactly as in get_job_application; submission counts use applied-date filters only, status-change counts use updated-date filters only."""
+    userid = str(config["configurable"]["user_id"]).strip()
+    filters = dict(
+        status_filter=status_filter, role_track=role_track, company=company, source=source,
+        applied_date_from=applied_date_from, applied_date_to=applied_date_to,
+        updated_date_from=updated_date_from, updated_date_to=updated_date_to,
+    )
+    with sessionMaker() as conn:
+        total = _filtered_applications_query(conn, userid, **filters).count()
+        if not total:
+            return "No matching job applications found in the tracker (exact total: 0)."
+        by_status = (
+            _filtered_applications_query(conn, userid, **filters)
+            .with_entities(JobApplication.status, func.count(JobApplication.id))
+            .group_by(JobApplication.status).order_by(func.count(JobApplication.id).desc()).all()
+        )
+        by_source = (
+            _filtered_applications_query(conn, userid, **filters)
+            .with_entities(JobApplication.source, func.count(JobApplication.id))
+            .group_by(JobApplication.source).order_by(func.count(JobApplication.id).desc()).all()
+        )
+        by_track = (
+            _filtered_applications_query(conn, userid, **filters)
+            .with_entities(JobApplication.role_track, func.count(JobApplication.id))
+            .group_by(JobApplication.role_track).order_by(func.count(JobApplication.id).desc()).all()
+        )
+
+    def _pct(n):
+        return f"{(100.0 * n / total):.1f}%"
+
+    lines = [f"EXACT TOTAL: {total} tracked application(s) match the filters."]
+    lines.append("By status: " + ", ".join(f"{s or 'Unknown'}={n} ({_pct(n)})" for s, n in by_status))
+    lines.append("By source: " + ", ".join(f"{s or 'Unknown'}={n} ({_pct(n)})" for s, n in by_source))
+    lines.append("By role track: " + ", ".join(f"{s or 'Other'}={n} ({_pct(n)})" for s, n in by_track))
+    responded = sum(n for s, n in by_status if (s or "") in {"Replied", "Assessment", "Interview", "Offer"})
+    interviewing = sum(n for s, n in by_status if (s or "") in {"Interview", "Offer"})
+    offers = sum(n for s, n in by_status if (s or "") == "Offer")
+    lines.append(
+        f"Response rate (Replied/Assessment/Interview/Offer): {responded} ({_pct(responded)}). "
+        f"Interview-or-offer rate: {interviewing} ({_pct(interviewing)}). "
+        f"Offer rate: {offers} ({_pct(offers)})."
+    )
+    lines.append("Report these exact numbers; do not recount or estimate totals from listed rows.")
+    return "\n".join(lines)
+
+
 @tool
 def get_job_application(
     config: RunnableConfig,
@@ -558,32 +651,17 @@ def get_job_application(
     updated_date_to: Annotated[str, "Optional inclusive end date for updated_at (YYYY-MM-DD)."] = "",
     limit: Annotated[int, "Maximum number of rows to return (default 200, maximum 500)."] = 200,
 ) -> str:
-    """List tracked job applications with company, role, track, source, date applied, updated date, days elapsed, status, next action, and notes. Use applied date filters for applications submitted in a period and updated date filters for status changes or recently changed rows. Submission counts must use date_applied only; status update queries must use updated_at only."""
+    """List tracked job applications with company, role, track, source, date applied, updated date, days elapsed, status, next action, and notes. Use applied date filters for applications submitted in a period and updated date filters for status changes or recently changed rows. Submission counts must use date_applied only; status update queries must use updated_at only. For totals, breakdowns, percentages, or success rates use get_application_stats instead — this tool caps returned rows (default 200, max 500), so counting its output undercounts."""
     userid = str(config["configurable"]["user_id"]).strip()
 
     with sessionMaker() as conn:
-        q = conn.query(JobApplication).filter(JobApplication.user_id == userid)
-        if status_filter.lower() == "active":
-            q = q.filter(~JobApplication.status.in_(["Rejected", "Ghosted", "Withdrawn"]))
-        elif status_filter.strip():
-            q = q.filter(JobApplication.status.ilike(status_filter.strip()))
-        if role_track.strip():
-            q = q.filter(JobApplication.role_track.ilike(role_track.strip()))
-        if company.strip():
-            q = q.filter(JobApplication.company.ilike(f"%{company.strip()}%"))
-        if source.strip():
-            q = q.filter(JobApplication.source.ilike(source.strip()))
-        for field, start_value, end_value in (
-            (JobApplication.date_applied, applied_date_from, applied_date_to),
-            (JobApplication.updated_at, updated_date_from, updated_date_to),
-        ):
-            if start_value.strip():
-                start_date = normalize_tracker_date(start_value)
-                q = q.filter(field >= start_date)
-            if end_value.strip():
-                end_date = normalize_tracker_date(end_value)
-                q = q.filter(field <= (end_date + " 23:59" if field is JobApplication.updated_at else end_date))
-
+        q = _filtered_applications_query(
+            conn, userid,
+            status_filter=status_filter, role_track=role_track, company=company, source=source,
+            applied_date_from=applied_date_from, applied_date_to=applied_date_to,
+            updated_date_from=updated_date_from, updated_date_to=updated_date_to,
+        )
+        exact_total = q.count()
         rows = q.order_by(JobApplication.updated_at.desc()).limit(max(1, min(limit, 500))).all()
 
     if not rows:
@@ -599,7 +677,7 @@ def get_job_application(
                 if normalized_date is None:
                     raise ValueError(f"Invalid date value: {r.date_applied!r}")
                 date_display = normalized_date
-                days = (date.today() - date.fromisoformat(normalized_date)).days
+                days = (today_ist() - date.fromisoformat(normalized_date)).days
                 days_str = f" ({days}d ago)"
             except ValueError:
                 pass
@@ -612,7 +690,8 @@ def get_job_application(
             + (f" | Notes: {r.notes}" if r.notes else "")
         )
 
-    return "TRACKED JOB APPLICATIONS:\n" + "\n".join(lines)
+    capped = f" (showing {len(rows)} of {exact_total}; use get_application_stats for exact totals)" if exact_total > len(rows) else ""
+    return f"TRACKED JOB APPLICATIONS ({exact_total} matching{capped}):\n" + "\n".join(lines)
 
 @tool
 def save_user_memories(config: RunnableConfig, fact: str, category: str = "general"):
