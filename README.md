@@ -46,6 +46,7 @@ Holkar is a full-stack job application tracker and AI career assistant built wit
 - Track applications in a built-in tracker UI (search, status filter/edit, CSV export) and generate charts from them
 - Connect Gmail just-in-time (read-only OAuth) when the agent needs to search your mail — no background sync, no stored mail beyond the refresh token
 - Research companies on the web (Tavily) for interview prep
+- Use the same agent tools from any MCP client (Claude Desktop, Cursor, etc.) through the authenticated streamable-http MCP endpoint at `/mcp`
 
 Everything lives in a single PostgreSQL database (users, threads, memories, applications, vectors and agent checkpoints). There is no separate vector DB.
 
@@ -120,6 +121,17 @@ Everything lives in a single PostgreSQL database (users, threads, memories, appl
 
 </details>
 
+<details>
+<summary><b>Remote MCP server</b></summary>
+
+- Streamable-http MCP server mounted at `/mcp` (`src/mcp_server.py`), registered in the FastAPI lifespan and path-rewritten so clients can use `/mcp` directly (no 307 redirect)
+- Same HS256 JWT as the REST routes: `Authorization: Bearer <token>` or the `access_token` cookie; missing/invalid auth returns `401`
+- Exposes the 12 agent tools (including `search_gmail_emails`); the internal `config` argument is hidden from MCP schemas and `user_id` is injected from the authenticated request
+- Stateless, per-request authentication, no default-user fallback
+- DNS-rebinding protection with explicit allowed hosts (`holkar.srijangupta.site`, `chatbot-b94m.onrender.com`, localhost); unknown hosts get `421`, bad origins get `403`
+
+</details>
+
 ### Agent tools
 
 | Tool | What it does |
@@ -149,6 +161,8 @@ flowchart TD
     API --> Agent["LangGraph agent<br/>llmchatbot ⇄ tools"]
     API --> RAG["RAG pipeline"]
     API --> Gmail["Gmail OAuth (read-only)<br/>/auth/gmail/connect → callback<br/>refresh token on User row"]
+    MCPClient["MCP client<br/>(Bearer JWT / auth cookie)"] -->|"streamable-http /mcp"| MCP["MCP server<br/>src/mcp_server.py"]
+    MCP --> Tools
 
     Agent --> LLM["Gemini 2.5 Flash<br/>(optional Ollama fallback)"]
     Agent --> CP[("PostgresSaver<br/>checkpoints")]
@@ -285,6 +299,7 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
 | `GET` | `/api/applications` | 🍪 | Lists tracked applications |
 | `PATCH` | `/api/applications/{app_id}` | 🍪 | Updates an application (e.g. status) inline |
 | `DELETE` | `/api/applications/{app_id}` | 🍪 | Deletes a tracked application |
+| `POST` | `/mcp` | 🔑/🍪 | Streamable-http MCP endpoint; exposes the agent tools as MCP tools |
 | `GET` | `/auth/gmail/connect` | 🍪 | Starts read-only Gmail OAuth (user id passed as `state`) |
 | `GET` | `/auth/gmail/callback` | — | Exchanges the code, stores the refresh token, redirects to `FRONTEND_URL?gmail=connected` |
 | `POST` | `/library/upload` | 🍪 | Uploads, chunks, embeds and indexes a PDF or TXT file |
@@ -292,10 +307,13 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
 | `DELETE` | `/library/{filename}` | 🍪 | Removes a document and its vector chunks |
 | `POST` | `/threads` | 🍪 | Creates a conversation thread |
 | `GET` | `/threads` | 🍪 | Lists the user's threads |
+| `DELETE` | `/threads/{thread_id}` | 🍪 | Deletes a conversation thread |
 | `GET` | `/history/{thread_id}` | 🍪 | Conversation history, including chart URLs |
+| `POST` | `/charts` | 🍪 | Stores a client-generated chart image |
+| `DELETE` | `/charts/{chart_filename}` | 🍪 | Deletes a generated chart image |
 | `DELETE` | `/user/{user_id}` | 🍪 | Deletes the account and all associated records |
 
-🍪 = requires the `access_token` cookie.
+🍪 = requires the `access_token` cookie. 🔑 = requires an `Authorization: Bearer <token>` header (the auth cookie is also accepted).
 
 ---
 
@@ -321,23 +339,25 @@ For frontend hot reload, run `npm run dev` inside `frontend/`. Vite serves on `h
 │       ├── components/           # AuthScreen, OtpScreen, ChatScreen (chat, tracker, profile), Landing, demo
 │       └── utils/                # Markdown renderer, text/chart normalization, analytics
 │
-└── src/chatbot/
-    ├── api.py                    # Routes, auth, Google Sign-In
-    ├── config.py                 # Environment configuration
-    ├── database.py               # SQLAlchemy engine and sessions
-    ├── date_utils.py             # Application date normalization
-    ├── job_application_merge.py  # Dedupe and merge logic
-    ├── model.py                  # SQLAlchemy models
-    ├── llm_model.py              # LangGraph agent, SSE event handler, LLM fallback
-    ├── gmail_tool.py             # Read-only Gmail search tool (JIT connect sentinel)
-    ├── memory.py                 # Long-term user memory
-    ├── chat_errors.py            # Chat error payload mapping
-    ├── checkpoint_pruning.py     # LangGraph checkpoint cleanup
-    └── llm/
-        ├── rag.py                # Chunking, embeddings, pgvector retrieval
-        └── tools.py              # RAG, JD match, tracker, memory, chart, web-search tools
+├── src/
+    ├── mcp_server.py             # Authenticated streamable-http MCP server at /mcp
+    └── chatbot/
+        ├── api.py                # Routes, auth, Google Sign-In
+        ├── config.py             # Environment configuration
+        ├── database.py           # SQLAlchemy engine and sessions
+        ├── date_utils.py         # Application date normalization
+        ├── job_application_merge.py  # Dedupe and merge logic
+        ├── model.py              # SQLAlchemy models
+        ├── llm_model.py          # LangGraph agent, SSE event handler, LLM fallback
+        ├── gmail_tool.py         # Read-only Gmail search tool (JIT connect sentinel)
+        ├── memory.py             # Long-term user memory
+        ├── chat_errors.py        # Chat error payload mapping
+        ├── checkpoint_pruning.py # LangGraph checkpoint cleanup
+        └── llm/
+            ├── rag.py            # Chunking, embeddings, pgvector retrieval
+            └── tools.py          # RAG, JD match, tracker, memory, chart, web-search tools
 
-├── tests/                        # pytest: chat errors, checkpoint pruning, job-application merge
+└── tests/                        # pytest: chat errors, checkpoint pruning, job-application merge
 ```
 
 ---
@@ -364,6 +384,7 @@ uvicorn src.chatbot.api:app --host 0.0.0.0 --port $PORT
 | `GOOGLE_CLIENT_ID` | Google Sign-In *and* Gmail OAuth client ID (served to the frontend at runtime via `GET /config`) *(optional)* |
 | `GOOGLE_CLIENT_SECRET` / `GOOGLE_REDIRECT_URI` / `FRONTEND_URL` | Gmail read-only OAuth flow *(optional)* |
 | `TAVILY_API_KEY` | Web search tool *(optional)* |
+| `MCP_ALLOWED_HOSTS` | Extra comma-separated hosts allowed on the `/mcp` transport (`:*` suffix allowed), in addition to the built-in production and localhost hosts *(optional)* |
 | `ENV` | `production` enables `Secure` cookies on HTTPS |
 | `LANGSMITH_TRACING` / `LANGSMITH_API_KEY` | LangSmith tracing *(optional)* |
 
@@ -383,6 +404,7 @@ uvicorn src.chatbot.api:app --host 0.0.0.0 --port $PORT
 | Category | Technologies |
 |---|---|
 | Backend | Python, FastAPI, SQLAlchemy |
+| MCP | MCP Python SDK (streamable-http, Bearer JWT auth) |
 | Frontend | React, Vite |
 | Agent framework | LangGraph, LangChain, LangSmith |
 | LLM | Gemini 2.5 Flash, Ollama (optional) |
